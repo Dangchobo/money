@@ -476,19 +476,23 @@ let S={
 
 // ── 저장/로드 ──
 const LS_KEY='budget_backup_v1';
+const LS_TS_KEY='budget_backup_ts_v1'; // 마지막 저장 시각(ms) - 기기 간 최신본 판별용
 let appUnlocked=false;
 let savedPw='';
 let saveTimer=null;
 
-// localStorage에 즉시 백업
-function saveLocal(snapshot){
-  try{localStorage.setItem(LS_KEY,snapshot);}catch(e){console.warn('로컬 저장 실패',e);const t=document.getElementById('toast');if(t){t.textContent='⚠️ 저장 실패! 새로고침하면 방금 입력한 내용이 사라질 수 있어요';t.style.background='#c0392b';t.classList.add('show');setTimeout(()=>{t.classList.remove('show');t.textContent='저장됨 ✓';t.style.background='';},4000);}else{alert('저장 실패: 이 브라우저에 데이터가 저장되지 않았습니다. 새로고침하면 방금 입력한 내용이 사라질 수 있습니다.');}}
+// localStorage에 즉시 백업 (타임스탬프도 함께 기록)
+function saveLocal(snapshot,ts){
+  try{
+    localStorage.setItem(LS_KEY,snapshot);
+    localStorage.setItem(LS_TS_KEY,String(ts||Date.now()));
+  }catch(e){console.warn('로컬 저장 실패',e);const t=document.getElementById('toast');if(t){t.textContent='⚠️ 저장 실패! 새로고침하면 방금 입력한 내용이 사라질 수 있어요';t.style.background='#c0392b';t.classList.add('show');setTimeout(()=>{t.classList.remove('show');t.textContent='저장됨 ✓';t.style.background='';},4000);}else{alert('저장 실패: 이 브라우저에 데이터가 저장되지 않았습니다. 새로고침하면 방금 입력한 내용이 사라질 수 있습니다.');}}
 }
 
-// Firebase에 저장 (딜레이 없음, 즉시)
-async function saveToFirebase(snapshot){
+// Firebase에 저장 (딜레이 없음, 즉시) - 타임스탬프를 같이 올려서 기기 간 최신본 비교가 가능하게 함
+async function saveToFirebase(snapshot,ts){
   try{
-    await setDoc(DOC,{data:snapshot});
+    await setDoc(DOC,{data:snapshot,updatedAt:ts||Date.now()});
     const t=document.getElementById('toast');
     if(t){t.classList.add('show');setTimeout(()=>t.classList.remove('show'),1600);}
   }catch(e){
@@ -499,12 +503,13 @@ async function saveToFirebase(snapshot){
 }
 
 function persist(){
+  const ts=Date.now();
   const snapshot=JSON.stringify(S);
-  // 1. 즉시 localStorage 백업
-  saveLocal(snapshot);
+  // 1. 즉시 localStorage 백업 (타임스탬프 포함)
+  saveLocal(snapshot,ts);
   // 2. Firebase는 디바운스 (300ms) - 너무 자주 쓰지 않게
   clearTimeout(saveTimer);
-  saveTimer=setTimeout(()=>saveToFirebase(snapshot),300);
+  saveTimer=setTimeout(()=>saveToFirebase(snapshot,ts),300);
 }
 
 function loadFromLocal(){
@@ -521,22 +526,47 @@ function loadFromLocal(){
   }catch(e){}
 }
 
-async function restoreFromFirebase(){try{const snap=await getDoc(DOC);if(snap.exists()){const data=snap.data();if(data&&data.data){const d=JSON.parse(data.data);if(d&&typeof d==='object'){if(d.appPassword)savedPw=d.appPassword;Object.assign(S,d);saveLocal(data.data);}}}}catch(e){console.warn('Firebase 복원 실패',e);}} async function syncFirebase(){
-  // Firebase에 현재 S 데이터 업로드만 함 (덮어쓰기 절대 안 함)
+// 페이지를 열 때, "이 기기의 로컬본"과 "Firebase본" 중 실제로 더 최신인 쪽만 채택한다.
+// (예전 버그: 기기 로드 시점마다 무조건 로컬본을 Firebase에 덮어써서, 다른 기기/탭에서 방금
+//  입력한 최신 데이터가 오래된 기기가 열리는 순간 통째로 사라지는 문제가 있었음)
+async function reconcileWithFirebase(){
+  const localTs=parseInt(localStorage.getItem(LS_TS_KEY)||'0',10);
   try{
-    const snapshot=JSON.stringify(S);
-    await saveToFirebase(snapshot);
+    const snap=await getDoc(DOC);
+    if(snap.exists()){
+      const data=snap.data();
+      const remoteTs=data&&data.updatedAt?data.updatedAt:0;
+      if(remoteTs>localTs){
+        // Firebase가 더 최신 → 이 기기 화면/로컬을 Firebase 데이터로 갱신
+        if(data.data){
+          const d=JSON.parse(data.data);
+          if(d&&typeof d==='object'){
+            if(d.appPassword)savedPw=d.appPassword;
+            Object.assign(S,d);
+            saveLocal(data.data,remoteTs);
+            renderActive();
+          }
+        }
+      }else if(localTs>remoteTs){
+        // 이 기기 로컬본이 더 최신 → Firebase로 업로드해서 맞춰줌
+        await saveToFirebase(JSON.stringify(S),localTs);
+      }
+      // 같으면(둘 다 0 포함) 아무 것도 하지 않음 - 불필요한 덮어쓰기 방지
+    }else{
+      // Firebase에 문서가 아직 없으면 현재 로컬 데이터를 최초 업로드
+      await saveToFirebase(JSON.stringify(S),localTs||Date.now());
+    }
   }catch(e){
-    console.warn('Firebase 업로드 실패 - localStorage로 계속 사용');
+    console.warn('Firebase 동기화 실패 - localStorage로 계속 사용',e);
   }
 }
 
 async function loadFromFirebase(){
-  // 1. localStorage 즉시 로드 → 화면 표시
+  // 1. localStorage 즉시 로드 → 화면 먼저 표시 (체감 속도용)
   loadFromLocal();
   showLock();
-  // 2. Firebase 백그라운드 동기화
-  if(!localStorage.getItem(LS_KEY)){await restoreFromFirebase();renderActive();} syncFirebase();
+  // 2. 백그라운드에서 Firebase와 대조해서 진짜 최신본으로 정리
+  reconcileWithFirebase();
 }
 
 function showLock(){
