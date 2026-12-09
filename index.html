@@ -302,7 +302,7 @@ body{font-family:'Noto Sans KR',sans-serif;background:var(--bg);color:var(--txt)
 <div class="app-wrap">
   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem">
     <div class="app-title" style="margin-bottom:0">💰 가계부</div>
-    <div style="display:flex;align-items:center;gap:6px;min-width:0"><span id="user-chip" style="font-size:11px;color:var(--txt3);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span><button data-onclick="logout()" style="background:none;border:1px solid var(--border);border-radius:var(--rs);padding:4px 10px;font-size:11px;color:var(--txt3);cursor:pointer;font-family:'Noto Sans KR',sans-serif;flex-shrink:0">로그아웃</button></div>
+    <div style="display:flex;align-items:center;gap:6px;min-width:0"><span id="user-chip" style="font-size:11px;color:var(--txt3);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span><button id="import-btn" data-onclick="importLegacy()" style="display:none;background:var(--acc);border:1px solid var(--acc);border-radius:var(--rs);padding:4px 10px;font-size:11px;color:#fff;cursor:pointer;font-family:'Noto Sans KR',sans-serif;flex-shrink:0">기존 데이터 가져오기</button><button data-onclick="logout()" style="background:none;border:1px solid var(--border);border-radius:var(--rs);padding:4px 10px;font-size:11px;color:var(--txt3);cursor:pointer;font-family:'Noto Sans KR',sans-serif;flex-shrink:0">로그아웃</button></div>
   </div>
 
   <div class="screen active" id="sc-ledger">
@@ -646,22 +646,41 @@ async function reconcileWithFirebase(){
   }
 }
 
-async function offerLegacyImport(){
-  // 주인 메일로 로그인했을 때만 예전 데이터 가져오기를 물어봄 (다른 사람은 바로 빈 가계부)
+function isOwner(){
   const me=((auth&&auth.currentUser&&auth.currentUser.email)||'').trim().toLowerCase();
-  if(!me||me!==OWNER_EMAIL.trim().toLowerCase())return;
-  let best=null;
+  return !!me&&me===OWNER_EMAIL.trim().toLowerCase();
+}
+// 예전 데이터 찾기: Firebase budget/main 과 이 기기 백업 중 더 최신 것
+async function findLegacy(){
+  let best=null,remoteErr=null;
   try{const lj=localStorage.getItem(LEG_KEY);if(lj)best={data:lj,ts:parseInt(localStorage.getItem(LEG_TS_KEY)||'0',10),from:'이 기기에 저장된 가계부'};}catch(e){}
   try{
     const ls=await getDoc(fsDoc(db,'budget','main'));
     if(ls.exists()){const d=ls.data();if(d&&d.data&&(!best||(d.updatedAt||0)>best.ts))best={data:d.data,ts:d.updatedAt||0,from:'기존 가계부'};}
-  }catch(e){/* 권한 없음 = 다른 사용자 → 빈 가계부로 시작 */}
-  if(best&&confirm('로그인 기능을 넣기 전에 쓰던 가계부 데이터('+best.from+')가 있어요.\n내 계정으로 가져올까요?\n\n[취소]를 누르면 빈 가계부로 시작해요.')){
-    try{const d=JSON.parse(best.data);if(d&&typeof d==='object'){delete d.appPassword;Object.assign(S,d);}}catch(e){}
-    renderActive();showToast2('기존 데이터를 가져왔어요 ✓');
-  }
-  persist();
+  }catch(e){remoteErr=e;}
+  return {best,remoteErr};
 }
+function applyLegacy(best){
+  try{const d=JSON.parse(best.data);if(d&&typeof d==='object'){delete d.appPassword;Object.assign(S,d);}}catch(e){return false;}
+  persist();renderActive();showToast2('기존 데이터를 가져왔어요 ✓');return true;
+}
+// 첫 로그인 시 자동으로 물어봄 (주인 메일일 때만)
+async function offerLegacyImport(){
+  if(!isOwner())return;
+  const {best}=await findLegacy();
+  if(best&&confirm('로그인 기능을 넣기 전에 쓰던 가계부 데이터('+best.from+')가 있어요.\n내 계정으로 가져올까요?\n\n[취소]를 눌러도 위쪽 [기존 데이터 가져오기] 버튼으로 나중에 가져올 수 있어요.'))applyLegacy(best);
+}
+// 버튼으로 직접 가져오기
+window.importLegacy=async function(){
+  if(!isOwner()){showToast2('주인 계정에서만 가져올 수 있어요');return;}
+  const {best,remoteErr}=await findLegacy();
+  if(!best){
+    showToast2(remoteErr?'기존 데이터를 읽을 권한이 없어요 (Firebase 규칙의 메일 확인)':'가져올 기존 데이터를 찾지 못했어요');
+    return;
+  }
+  if(!confirm('기존 가계부 데이터('+best.from+')를 가져올까요?\n\n지금 이 계정에 입력된 내용은 기존 데이터로 덮어써져요.'))return;
+  applyLegacy(best);
+};
 
 function showLoginErr(m){const e=document.getElementById('login-err');if(e)e.textContent=m||'';}
 function hideLogin(){const ov=document.getElementById('login-overlay');if(ov)ov.style.display='none';}
@@ -673,7 +692,8 @@ function startForUser(user){
   LS_KEY='budget_u_'+user.uid;LS_TS_KEY='budget_u_ts_'+user.uid;
   DOC=fsDoc(db,'users',user.uid);
   loadFromLocal();
-  const chip=document.getElementById('user-chip');if(chip)chip.textContent=user.displayName||user.email||'';
+  const chip=document.getElementById('user-chip');if(chip){chip.textContent=user.email||user.displayName||'';chip.title=user.displayName||'';}
+  const ib=document.getElementById('import-btn');if(ib)ib.style.display=isOwner()?'':'none';
   appUnlocked=true;hideLogin();renderActive();
   reconcileWithFirebase();
 }
