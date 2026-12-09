@@ -556,6 +556,8 @@ let S={
 // ── 저장/로드 ──
 // 예전(로그인 도입 전) 저장 키 - 최초 로그인 시 데이터 가져오기용
 const LEG_KEY='budget_backup_v1',LEG_TS_KEY='budget_backup_ts_v1';
+// ★ 기존 가계부 데이터를 가져올 수 있는 주인 구글 메일 (Firebase 규칙에 넣은 메일과 똑같이)
+const OWNER_EMAIL='transgpffhqhsl@gmail.com';
 // 로그인한 사용자별 저장 키 (로그인 후 설정)
 let LS_KEY='budget_u_none';
 let LS_TS_KEY='budget_u_ts_none'; // 마지막 저장 시각(ms) - 기기 간 최신본 판별용
@@ -645,6 +647,9 @@ async function reconcileWithFirebase(){
 }
 
 async function offerLegacyImport(){
+  // 주인 메일로 로그인했을 때만 예전 데이터 가져오기를 물어봄 (다른 사람은 바로 빈 가계부)
+  const me=((auth&&auth.currentUser&&auth.currentUser.email)||'').trim().toLowerCase();
+  if(!me||me!==OWNER_EMAIL.trim().toLowerCase())return;
   let best=null;
   try{const lj=localStorage.getItem(LEG_KEY);if(lj)best={data:lj,ts:parseInt(localStorage.getItem(LEG_TS_KEY)||'0',10),from:'이 기기에 저장된 가계부'};}catch(e){}
   try{
